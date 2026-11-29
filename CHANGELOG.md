@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.5
+
+- Add Sonarr season-level interactive release lookup (`get_sonarr_season_releases`), target-validated full-season manual grab (`grab_sonarr_season_release`), and per-indexer/full-season counts on release pages.
+- Add allowlist-redacted indexer, profile, tag, size-limit, and log diagnostics for Sonarr and Radarr so missing releases, category/tag rules, and single-page indexer saturation can be diagnosed without exposing credentials.
+- Compact Sonarr and Radarr series, episode, queue, queue-details, history, and blocklist responses to avoid 12 KB truncation on large libraries and long-running series.
+- Fix multi-episode repair friction: refund productive webhook verification attempts, coalesce rapid multi-item webhook bursts, deduplicate repeated identical progress updates, raise lifecycle `userUpdate` limits, and split long Discord repair messages cleanly across chunks.
+
 ## 0.2.4
 
 - Find and repair future-dated Plex entries that keep TV shows and movies stuck in Recently Added. The repair uses the configured role and confirmation policy and checks the resulting dates in Plex.
