@@ -758,6 +758,62 @@ test("clearing all repairs aborts work and removes completed history", async (t)
   await service.shutdown();
 });
 
+test("productive webhook verifications refund attempts, suppress repeated identical progress, and coalesce multi-item bursts", async (t) => {
+  const { db } = openFixture(t);
+  const store = new RepairCaseStore(db);
+  const repairCase = store.create({ ...caseParams("webhook-burst"), maxAttempts: 2 });
+  const delivered: unknown[] = [];
+  let runs = 0;
+
+  const service = new RepairCaseService(store, {
+    webhookCoalesceMs: 120,
+    runner: async (_current, context) => {
+      runs += 1;
+      if (context.resume?.source === "webhook") {
+        await context.progress("Sonarr reported new activity for this repair. I’m verifying the result now.");
+      }
+      if (runs < 5) {
+        return {
+          wake: {
+            type: "arr_event",
+            provider: "sonarr",
+            eventType: "download",
+            mediaIds: ["episode:1", "episode:2", "series:1516"],
+            completionPolicy: "any",
+          },
+        };
+      }
+      return { status: "resolved", deliveries: [{ kind: "discord_message", payload: { content: "All episodes verified." }, dedupeKey: "done" }] };
+    },
+    onDelivery: async (delivery) => { delivered.push(delivery.payload); },
+  });
+  service.start();
+
+  await waitUntil(() => store.get(repairCase.id)?.status === "waiting" && runs === 1);
+  service.receiveEvent({ provider: "sonarr", eventId: "dl-1", eventType: "download", mediaIds: ["episode:1", "series:1516"] });
+  await waitUntil(() => store.get(repairCase.id)?.status === "waiting" && runs === 2);
+
+  const startedBurstAt = Date.now();
+  service.receiveEvent({ provider: "sonarr", eventId: "dl-2", eventType: "download", mediaIds: ["episode:2", "series:1516"] });
+  await delay(30);
+  assert.equal(runs, 2);
+
+  await waitUntil(() => store.get(repairCase.id)?.status === "waiting" && runs === 3);
+  assert.ok(Date.now() - startedBurstAt >= 90);
+
+  service.receiveEvent({ provider: "sonarr", eventId: "dl-3", eventType: "download", mediaIds: ["episode:1", "series:1516"] });
+  await waitUntil(() => store.get(repairCase.id)?.status === "waiting" && runs === 4);
+
+  service.receiveEvent({ provider: "sonarr", eventId: "dl-4", eventType: "download", mediaIds: ["episode:2", "series:1516"] });
+  await waitUntil(() => store.get(repairCase.id)?.status === "resolved");
+
+  assert.equal(runs, 5);
+  assert.equal(store.get(repairCase.id)?.status, "resolved");
+  const webhookProgressDeliveries = delivered.filter((item) => item === "Sonarr reported new activity for this repair. I’m verifying the result now.");
+  assert.equal(webhookProgressDeliveries.length, 1);
+  await service.shutdown();
+});
+
 function caseParams(title: string): CreateRepairCase {
   return {
     id: title,

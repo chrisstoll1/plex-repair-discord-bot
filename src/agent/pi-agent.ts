@@ -18,6 +18,7 @@ import type { ConversationMessage } from "../storage/conversation.js";
 import type { SettingsStore } from "../storage/settings.js";
 import type { ToolAgentTask } from "../storage/tool-agent-tasks.js";
 import type { ManualImportMode, ManualImportOverride } from "../services/arr-client.js";
+import type { ArrLogQuery } from "../services/arr-logs.js";
 import type { PlexScannerLogQuery } from "../services/plex-scanner-logs.js";
 import type { PlexMovieSearch, PlexMovieMatchQuery, PlexMovieSplit, PlexMovieFixMatch } from "../services/plex-movies.js";
 import type { PlexAddedDateFix, PlexFutureAddedQuery } from "../services/plex-added-dates.js";
@@ -765,7 +766,7 @@ export class PiAgentService {
           label: "Wait for external progress",
           description: "Suspend this repair for a covered Sonarr/Radarr event, with quiet fallback monitoring if an event is missed, or use a timed check when no integration covers the change. Release metadata delays fallback checks until after availability.",
           parameters: Type.Object({
-            userUpdate: Type.String({ description: "Short plain-language update for the user explaining what is happening and that work will continue automatically", maxLength: 500 }),
+            userUpdate: Type.String({ description: "Complete plain-language message shown to the user, including any requested list or answer and explaining that work continues automatically. Only userUpdate is sent to Discord; prose written outside this tool call is not delivered.", maxLength: 1800 }),
             checkpoint: Type.String({ description: "Compact internal summary of findings, actions, IDs, expected outcome, and next verification step", maxLength: 6000 }),
             reason: Type.Union([Type.Literal("release"), Type.Literal("download"), Type.Literal("import"), Type.Literal("availability"), Type.Literal("external_progress")], { description: "Current external blocker: release for unaired/unreleased media, download for an active download, import for pending import, availability for released media awaiting a source, or external_progress for another external change" }),
             availableAt: Type.Optional(Type.String({ description: "Required for reason=release: exact ISO timestamp with timezone from service metadata (Sonarr airDateUtc or Radarr release metadata). Never invent a time from a date-only value. The server checks after this time plus a grace period while still accepting early download events." })),
@@ -796,7 +797,7 @@ export class PiAgentService {
           label: "Wait for Plex indexing",
           description: "After one Plex refresh request, suspend until a timed exact-media verification only if the library is actively scanning. Repeated use is bounded and cannot trigger another Plex refresh.",
           parameters: Type.Object({
-            userUpdate: Type.String({ description: "Short plain-language update explaining that Plex indexing will be checked automatically", maxLength: 500 }),
+            userUpdate: Type.String({ description: "Complete plain-language message shown to the user explaining that Plex indexing will be checked automatically. Only userUpdate is sent to Discord; prose written outside this tool call is not delivered.", maxLength: 1000 }),
             checkpoint: Type.String({ description: "Compact internal summary including the accepted refresh, show or movie rating key, path, and next exact verification", maxLength: 6000 }),
             sectionId: Type.Number({ description: "Plex library section ID whose active scan was verified" }),
             missingMedia: Type.Array(Type.String(), { minItems: 1, description: "Exact episode or movie labels Plex still cannot see" }),
@@ -815,7 +816,7 @@ export class PiAgentService {
           description: "Finish the current repair as verified resolved, needing user input, or blocked with no automatic path remaining.",
           parameters: Type.Object({
             status: Type.Union([Type.Literal("resolved"), Type.Literal("needs_input"), Type.Literal("blocked")]),
-            userUpdate: Type.String({ description: "Plain-language final update for the user", maxLength: 1000 }),
+            userUpdate: Type.String({ description: "Complete plain-language final message shown to the user, including any requested list or answer. Only userUpdate is sent to Discord; prose written outside this tool call is not delivered.", maxLength: 1800 }),
             checkpoint: Type.String({ description: "Compact internal final findings and actions", maxLength: 6000 }),
           }),
           execute: async (_toolCallId, params: { status: "resolved" | "needs_input" | "blocked"; userUpdate: string; checkpoint: string }) => {
@@ -1033,10 +1034,13 @@ export class PiAgentService {
       defineTool({
         name: "get_sonarr_series",
         label: "Get Sonarr series",
-        description: "Inspect an existing Sonarr series by ID, including monitored state, path, root folder, seriesType, season folders, profile IDs, and seasons. Use before changing series settings, moving location, renaming files, or triggering a search for an existing series.",
-        parameters: Type.Object({ seriesId: Type.Number({ description: "Sonarr series ID" }) }),
-        execute: async (_toolCallId, params: { seriesId: number }) => {
-          const results = await clients().sonarr.getSeries(params.seriesId);
+        description: "Inspect a compact, non-truncating summary of an existing Sonarr series by ID, including external IDs, alternate titles, scene numbering, tags, monitored state, path, root folder, seriesType, season folders, profile IDs, and season stats. Optionally filter seasons to one seasonNumber.",
+        parameters: Type.Object({
+          seriesId: Type.Number({ description: "Sonarr series ID" }),
+          seasonNumber: Type.Optional(Type.Integer({ minimum: 0, description: "Optional season number to filter the returned season list" })),
+        }),
+        execute: async (_toolCallId, params: { seriesId: number; seasonNumber?: number }) => {
+          const results = await clients().sonarr.getCompactSeries(params.seriesId, params.seasonNumber);
           return toolResponse(results);
         },
       }),
@@ -1103,17 +1107,17 @@ export class PiAgentService {
       defineTool({
         name: "get_radarr_queue",
         label: "Get Radarr queue",
-        description: "Inspect Radarr download/import queue items. Use before retrying or removing a Radarr queue item.",
+        description: "Inspect compact Radarr download/import queue items without raw movie metadata bloat. Use before retrying or removing a Radarr queue item.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemId: Type.Optional(Type.Number({ description: "Optional Radarr movie ID filter" })),
           status: Type.Optional(Type.Array(Type.String(), { description: "Optional queue status filters" })),
         }),
         execute: async (_toolCallId, params: QueueToolParams) => {
-          const results = await clients().radarr.getQueue({
+          const results = await clients().radarr.getCompactQueue({
             page: params.page,
-            pageSize: params.pageSize,
+            pageSize: params.pageSize ?? 20,
             itemIds: params.itemId === undefined ? undefined : [params.itemId],
             status: params.status,
             includeItem: true,
@@ -1124,17 +1128,17 @@ export class PiAgentService {
       defineTool({
         name: "get_sonarr_queue",
         label: "Get Sonarr queue",
-        description: "Inspect Sonarr download/import queue items. Use before retrying or removing a Sonarr queue item.",
+        description: "Inspect compact Sonarr download/import queue items without embedded full-series bloat. Use before retrying or removing a Sonarr queue item.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemId: Type.Optional(Type.Number({ description: "Optional Sonarr series ID filter" })),
           status: Type.Optional(Type.Array(Type.String(), { description: "Optional queue status filters" })),
         }),
         execute: async (_toolCallId, params: QueueToolParams) => {
-          const results = await clients().sonarr.getQueue({
+          const results = await clients().sonarr.getCompactQueue({
             page: params.page,
-            pageSize: params.pageSize,
+            pageSize: params.pageSize ?? 20,
             itemIds: params.itemId === undefined ? undefined : [params.itemId],
             status: params.status,
             includeItem: true,
@@ -1145,82 +1149,82 @@ export class PiAgentService {
       defineTool({
         name: "get_radarr_queue_details",
         label: "Get Radarr queue details",
-        description: "Inspect detailed Radarr queue entries for one movie. Use this for failed/stuck import diagnosis before retry/remove actions.",
+        description: "Inspect compact detailed Radarr queue entries and status counts for one movie. Use this for failed/stuck import diagnosis before retry/remove actions.",
         parameters: Type.Object({ itemId: Type.Number({ description: "Radarr movie ID" }) }),
         execute: async (_toolCallId, params: QueueDetailsToolParams) => {
-          const results = await clients().radarr.getQueueDetails({ itemId: params.itemId, includeItem: true });
+          const results = await clients().radarr.getCompactQueueDetails({ itemId: params.itemId, includeItem: true });
           return toolResponse(results);
         },
       }),
       defineTool({
         name: "get_sonarr_queue_details",
         label: "Get Sonarr queue details",
-        description: "Inspect detailed Sonarr queue entries for one series, optionally limited to episode IDs. Use this for failed/stuck import diagnosis before retry/remove actions.",
+        description: "Inspect compact detailed Sonarr queue entries and status counts for one series, optionally limited to episode IDs. Use this for failed/stuck import diagnosis before retry/remove actions.",
         parameters: Type.Object({
           itemId: Type.Number({ description: "Sonarr series ID" }),
           episodeIds: Type.Optional(Type.Array(Type.Number(), { description: "Optional Sonarr episode IDs" })),
         }),
         execute: async (_toolCallId, params: QueueDetailsToolParams) => {
-          const results = await clients().sonarr.getQueueDetails({ itemId: params.itemId, episodeIds: params.episodeIds, includeItem: true });
+          const results = await clients().sonarr.getCompactQueueDetails({ itemId: params.itemId, episodeIds: params.episodeIds, includeItem: true });
           return toolResponse(results);
         },
       }),
       defineTool({
         name: "get_radarr_history",
         label: "Get Radarr history",
-        description: "Inspect Radarr history for grabs, imports, failures, and deletes. Use before queue removal, blocklist inspection, or manual import execution.",
+        description: "Inspect compact Radarr history for grabs, imports, failures, and deletes. Use before queue removal, blocklist inspection, or manual import execution.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemId: Type.Optional(Type.Number({ description: "Optional Radarr movie ID filter" })),
           downloadId: Type.Optional(Type.String({ description: "Optional download ID filter" })),
         }),
         execute: async (_toolCallId, params: HistoryToolParams) => {
-          const results = await clients().radarr.getHistory({ ...params, includeItem: true });
+          const results = await clients().radarr.getCompactHistory({ ...params, pageSize: params.pageSize ?? 20, includeItem: true });
           return toolResponse(results);
         },
       }),
       defineTool({
         name: "get_sonarr_history",
         label: "Get Sonarr history",
-        description: "Inspect Sonarr history for grabs, imports, failures, and deletes. Use before queue removal, blocklist inspection, or manual import execution.",
+        description: "Inspect compact Sonarr history for grabs, imports, failures, and deletes. Use before queue removal, blocklist inspection, or manual import execution.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemId: Type.Optional(Type.Number({ description: "Optional Sonarr series ID filter" })),
           episodeId: Type.Optional(Type.Number({ description: "Optional Sonarr episode ID filter" })),
           downloadId: Type.Optional(Type.String({ description: "Optional download ID filter" })),
         }),
         execute: async (_toolCallId, params: HistoryToolParams) => {
-          const results = await clients().sonarr.getHistory({ ...params, includeItem: true });
+          const results = await clients().sonarr.getCompactHistory({ ...params, pageSize: params.pageSize ?? 20, includeItem: true });
           return toolResponse(results);
         },
       }),
       defineTool({
         name: "get_radarr_blocklist",
         label: "Get Radarr blocklist",
-        description: "Inspect Radarr blocklist entries. Use when a release cannot be grabbed or a retry keeps being rejected.",
+        description: "Inspect compact Radarr blocklist entries. Use when a release cannot be grabbed or a retry keeps being rejected.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemIds: Type.Optional(Type.Array(Type.Number(), { description: "Optional Radarr movie IDs" })),
         }),
         execute: async (_toolCallId, params: BlocklistToolParams) => {
-          const results = await clients().radarr.getBlocklist(params);
+          const results = await clients().radarr.getCompactBlocklist({ ...params, pageSize: params.pageSize ?? 20 });
           return toolResponse(results);
         },
       }),
       defineTool({
         name: "get_sonarr_blocklist",
         label: "Get Sonarr blocklist",
-        description: "Inspect Sonarr blocklist entries. Use when a release cannot be grabbed or a retry keeps being rejected.",
+        description: "Inspect compact Sonarr blocklist entries. Use when a release cannot be grabbed or a retry keeps being rejected.",
         parameters: Type.Object({
           page: Type.Optional(Type.Number({ description: "Page number, default 1" })),
-          pageSize: Type.Optional(Type.Number({ description: "Page size, default 10" })),
+          pageSize: Type.Optional(Type.Number({ description: "Page size, default 20" })),
           itemIds: Type.Optional(Type.Array(Type.Number(), { description: "Optional Sonarr series IDs" })),
         }),
         execute: async (_toolCallId, params: BlocklistToolParams) => {
-          const results = await clients().sonarr.getBlocklist(params);
+          const results = await clients().sonarr.getCompactBlocklist({ ...params, pageSize: params.pageSize ?? 20 });
           return toolResponse(results);
         },
       }),
@@ -1287,13 +1291,15 @@ export class PiAgentService {
       defineTool({
         name: "get_sonarr_episodes",
         label: "Get Sonarr episodes",
-        description: "List Sonarr episodes for an existing series ID, optionally limited to a season. Use this to map SxxEyy requests to Sonarr episode IDs and episode file IDs.",
+        description: "List compact Sonarr episode records for an existing series ID, optionally limited to a season and paginated. Includes episode IDs, file IDs, air dates, and scene numbering fields without raw overview truncation.",
         parameters: Type.Object({
           seriesId: Type.Number({ description: "Sonarr series ID" }),
-          seasonNumber: Type.Optional(Type.Number({ description: "Optional season number, use 0 for specials" })),
+          seasonNumber: Type.Optional(Type.Integer({ minimum: 0, description: "Optional season number, use 0 for specials" })),
+          offset: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based episode offset, default 0" })),
+          limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Episodes per page, default 50" })),
         }),
-        execute: async (_toolCallId, params: { seriesId: number; seasonNumber?: number }) => {
-          const results = await clients().sonarr.getEpisodes(params.seriesId, params.seasonNumber);
+        execute: async (_toolCallId, params: { seriesId: number; seasonNumber?: number; offset?: number; limit?: number }) => {
+          const results = await clients().sonarr.getCompactEpisodes(params.seriesId, params);
           return toolResponse(results);
         },
       }),
@@ -1333,7 +1339,7 @@ export class PiAgentService {
       defineTool({
         name: "get_sonarr_episode_releases",
         label: "Get Sonarr episode releases",
-        description: "Run an interactive Sonarr release lookup and return a compact page. Results rejected only because the existing file meets cutoff remain manual-grab candidates. Continue with offset while hasMore is true before concluding no release exists.",
+        description: "Run an interactive Sonarr release lookup for one episode and return a compact page with per-indexer counts. Results rejected only because the existing file meets cutoff remain manual-grab candidates. Continue with offset while hasMore is true before concluding no release exists.",
         parameters: Type.Object({
           episodeId: Type.Number({ description: "Sonarr episode ID" }),
           offset: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based result offset, default 0" })),
@@ -1344,6 +1350,84 @@ export class PiAgentService {
           const results = await clients().sonarr.getEpisodeReleases(params.episodeId, params);
           return toolResponse(results);
         },
+      }),
+      defineTool({
+        name: "get_sonarr_season_releases",
+        label: "Get Sonarr season releases",
+        description: "Run an interactive Sonarr release lookup for an entire season (including season packs) and return a compact page with fullSeason and per-indexer counts. Continue with offset while hasMore is true before concluding no season pack was returned.",
+        parameters: Type.Object({
+          seriesId: Type.Integer({ minimum: 1, description: "Sonarr series ID" }),
+          seasonNumber: Type.Integer({ minimum: 0, description: "Season number, use 0 for specials" }),
+          offset: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based result offset, default 0" })),
+          limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Results per page, default 20" })),
+          refresh: Type.Optional(Type.Boolean({ description: "Start a fresh release-search snapshot. Use on the first page after external state changes; later pages reuse that snapshot." })),
+        }),
+        execute: async (_toolCallId, params: { seriesId: number; seasonNumber: number } & ReleasePageToolParams) => {
+          const results = await clients().sonarr.getSeasonReleases(params.seriesId, params.seasonNumber, params);
+          return toolResponse(results);
+        },
+      }),
+      defineTool({
+        name: "get_sonarr_indexers",
+        label: "Get Sonarr indexers",
+        description: "Read-only redacted summary of Sonarr indexers, enabled search modes, categories, resolved tags, seed criteria, sanitized base URLs, backoff status, and health warnings. All secrets (API keys, passkeys, cookies, passwords) are excluded by allowlist.",
+        parameters: Type.Object({
+          indexerId: Type.Optional(Type.Integer({ minimum: 1, description: "Optional Sonarr indexer ID to inspect one indexer" })),
+        }),
+        execute: async (_toolCallId, params: { indexerId?: number }) => toolResponse(await clients().sonarr.getIndexers(params.indexerId)),
+      }),
+      defineTool({
+        name: "get_sonarr_profiles",
+        label: "Get Sonarr profiles and tags",
+        description: "Read-only compact summary of Sonarr tags, quality profiles (allowed qualities and cutoffs), release profiles (required/ignored terms, tags, indexer scopes), and quality size limits.",
+        parameters: Type.Object({}),
+        execute: async () => toolResponse(await clients().sonarr.getProfiles()),
+      }),
+      defineTool({
+        name: "get_sonarr_logs",
+        label: "Read Sonarr logs",
+        description: "Read-only redacted search over Sonarr log files (prioritizing trace/debug/info logs). Use a show title, indexer name, or search term to inspect outgoing Torznab/Newznab queries, returned counts, and parser/indexer errors. Reports whether debug/trace logs are available.",
+        parameters: Type.Object({
+          query: Type.String({ minLength: 3, maxLength: 500, description: "Literal case-insensitive substring; not a regular expression" }),
+          since: Type.Optional(Type.String({ description: "Inclusive Sonarr server local time YYYY-MM-DDTHH:mm:ss without timezone suffix" })),
+          until: Type.Optional(Type.String({ description: "Inclusive Sonarr server local time YYYY-MM-DDTHH:mm:ss without timezone suffix" })),
+          level: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("trace"), Type.Literal("debug"), Type.Literal("info"), Type.Literal("warn"), Type.Literal("error")])),
+          contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, description: "Surrounding lines per match, default 1" })),
+          limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Maximum returned lines, default 40" })),
+          offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000, description: "nextOffset from previous result, default 0" })),
+        }),
+        execute: async (_toolCallId, params: ArrLogQuery) => toolResponse(await clients().sonarr.getLogs(params)),
+      }),
+      defineTool({
+        name: "get_radarr_indexers",
+        label: "Get Radarr indexers",
+        description: "Read-only redacted summary of Radarr indexers, enabled search modes, categories, resolved tags, seed criteria, sanitized base URLs, backoff status, and health warnings. All secrets (API keys, passkeys, cookies, passwords) are excluded by allowlist.",
+        parameters: Type.Object({
+          indexerId: Type.Optional(Type.Integer({ minimum: 1, description: "Optional Radarr indexer ID to inspect one indexer" })),
+        }),
+        execute: async (_toolCallId, params: { indexerId?: number }) => toolResponse(await clients().radarr.getIndexers(params.indexerId)),
+      }),
+      defineTool({
+        name: "get_radarr_profiles",
+        label: "Get Radarr profiles and tags",
+        description: "Read-only compact summary of Radarr tags, quality profiles (allowed qualities and cutoffs), and quality size limits.",
+        parameters: Type.Object({}),
+        execute: async () => toolResponse(await clients().radarr.getProfiles()),
+      }),
+      defineTool({
+        name: "get_radarr_logs",
+        label: "Read Radarr logs",
+        description: "Read-only redacted search over Radarr log files (prioritizing trace/debug/info logs). Use a movie title, indexer name, or search term to inspect outgoing queries, returned counts, and parser/indexer errors. Reports whether debug/trace logs are available.",
+        parameters: Type.Object({
+          query: Type.String({ minLength: 3, maxLength: 500, description: "Literal case-insensitive substring; not a regular expression" }),
+          since: Type.Optional(Type.String({ description: "Inclusive Radarr server local time YYYY-MM-DDTHH:mm:ss without timezone suffix" })),
+          until: Type.Optional(Type.String({ description: "Inclusive Radarr server local time YYYY-MM-DDTHH:mm:ss without timezone suffix" })),
+          level: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("trace"), Type.Literal("debug"), Type.Literal("info"), Type.Literal("warn"), Type.Literal("error")])),
+          contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, description: "Surrounding lines per match, default 1" })),
+          limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Maximum returned lines, default 40" })),
+          offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000, description: "nextOffset from previous result, default 0" })),
+        }),
+        execute: async (_toolCallId, params: ArrLogQuery) => toolResponse(await clients().radarr.getLogs(params)),
       }),
       defineTool({
         name: "get_radarr_movie_files",
@@ -1661,6 +1745,35 @@ export class PiAgentService {
           if (policy) return policy;
 
           const results = await clients().sonarr.grabEpisodeRelease(params.episodeId, {
+            guid: params.guid,
+            indexerId: params.indexerId,
+            title: params.releaseTitle,
+            allowRejected: params.allowRejected,
+          });
+          return toolResponse(results);
+        },
+      }),
+      defineTool({
+        name: "grab_sonarr_season_release",
+        label: "Grab Sonarr season release",
+        description: "Force-grab a specific full-season release returned by get_sonarr_season_releases while preserving existing episode files. The server re-runs the target season lookup and validates fullSeason=true, title, GUID, and indexer before submitting. Set allowRejected=true only after inspecting the exact rejection reasons. Requires confirmation when configured.",
+        parameters: Type.Object({
+          seriesId: Type.Integer({ minimum: 1, description: "Sonarr series ID used for the season lookup" }),
+          seasonNumber: Type.Integer({ minimum: 0, description: "Season number used for the season lookup, use 0 for specials" }),
+          releaseTitle: Type.String({ description: "Exact title from the selected full-season release result" }),
+          guid: Type.String({ description: "Release guid from Sonarr season release results" }),
+          indexerId: Type.Integer({ minimum: 1, description: "Indexer ID from Sonarr season release results" }),
+          allowRejected: Type.Boolean({ description: "True for an intentional manual grab of a rejected full-season result, including existing-file cutoff rejections" }),
+          confirmed: Type.Optional(Type.Boolean({ description: "True only when the user explicitly confirmed this exact action" })),
+        }),
+        execute: async (_toolCallId, params: { seriesId: number; seasonNumber: number } & TargetedReleaseGrabToolParams) => {
+          const policy = authorizeRepair(readRuntimeSettings(this.store), context, {
+            action: `Grab Sonarr season release ${params.releaseTitle} guid=${params.guid} indexer=${params.indexerId} for series ID ${params.seriesId} season ${params.seasonNumber}${params.allowRejected ? " with inspected rejections overridden" : ""}`,
+            confirmed: params.confirmed,
+          });
+          if (policy) return policy;
+
+          const results = await clients().sonarr.grabSeasonRelease(params.seriesId, params.seasonNumber, {
             guid: params.guid,
             indexerId: params.indexerId,
             title: params.releaseTitle,

@@ -18,7 +18,7 @@ Plex Repairman separates read-only diagnosis from write actions. Policy checks r
 
 ### Diagnosis (Read-Only)
 
-- Compare Plex availability against Sonarr and Radarr items, queues, history, files, and available releases for movies, series, seasons, episodes, specials, and anime.
+- Compare Plex availability against Sonarr and Radarr items, queues, history, files, and available releases for movies, series, seasons, episodes, specials, and anime—including full-season interactive lookups, redacted indexer/profile/tag settings, and redacted Sonarr/Radarr log search.
 - Inspect Plex scanner, matcher, analysis, and server logs via Plex's `/diagnostics/logs` ZIP API without mounting Plex directories on the host:
   - Logs are read strictly in memory and never extracted to disk; tokens are redacted.
   - Enforces hard safety limits: 32 MiB archive download cap, 16 MiB per log file, 64 MiB total selected logs, 2,000 archive entries.

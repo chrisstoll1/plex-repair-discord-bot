@@ -1,6 +1,6 @@
 # TrueNAS catalog package
 
-This directory contains the source for the **community** app in [truenas/apps](https://github.com/truenas/apps). This source targets image **0.2.4** as catalog version **1.0.3**. The initial catalog version **1.0.0** for 0.2.2 was merged in [app-addition PR #6560](https://github.com/truenas/apps/pull/6560).
+This directory contains the source for the **community** app in [truenas/apps](https://github.com/truenas/apps). This source targets image **0.2.5** as catalog version **1.0.4**. The initial catalog version **1.0.0** for 0.2.2 was merged in [app-addition PR #6560](https://github.com/truenas/apps/pull/6560).
 
 The package follows the upstream [contribution guide](https://github.com/truenas/apps/blob/master/CONTRIBUTIONS.md). It includes metadata, generated listing data, install/edit questions, a Compose template and two storage test cases. `toolchain.json` pins the upstream source and validation image used to verify it. Generated rendering libraries and rendered Compose files are deliberately excluded from Git.
 
@@ -40,11 +40,11 @@ node scripts/check-truenas-catalog.mjs --write --image plex-repairman:dev
 ## Release and submission
 
 1. Merge the reviewed application changes into **master** and let the Container checks pass. Publishing an image does not itself restart a TrueNAS app; existing production deployments remain a separate operation.
-2. Create the Git tag **v0.2.4** on the reviewed master commit. The Container workflow requires the tag to match package.json and its commit to belong to master. It checks dependencies, tests the application and catalog installations, then publishes the stable image and exact source/build tags. Wait for the intended workflow to succeed.
+2. Create the Git tag **v0.2.5** on the reviewed master commit. The Container workflow requires the tag to match package.json and its commit to belong to master. It checks dependencies, tests the application and catalog installations, then publishes the stable image and exact source/build tags. Wait for the intended workflow to succeed.
 3. Export a submission with the verified public image digest:
 
    ```bash
-   node scripts/prepare-truenas-release.mjs --output .agent-local/truenas-submission-0.2.4
+   node scripts/prepare-truenas-release.mjs --output .agent-local/truenas-submission-0.2.5
    ```
 
    The exporter refuses an unpublished release, a mismatched version label, a root-default image, a wrong platform or an existing destination. It records the source revision and pins the manifest digest. It does not publish anything or change production.
