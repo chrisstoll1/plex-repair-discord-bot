@@ -22,6 +22,10 @@ const SONARR_READ_TOOLS = [
   "get_sonarr_episode_file",
   "preview_sonarr_rename",
   "get_sonarr_episode_releases",
+  "get_sonarr_season_releases",
+  "get_sonarr_indexers",
+  "get_sonarr_profiles",
+  "get_sonarr_logs",
   "get_sonarr_command",
 ] as const;
 
@@ -36,6 +40,9 @@ const RADARR_READ_TOOLS = [
   "get_radarr_blocklist",
   "preview_radarr_manual_import",
   "get_radarr_movie_releases",
+  "get_radarr_indexers",
+  "get_radarr_profiles",
+  "get_radarr_logs",
   "preview_radarr_rename",
   "get_radarr_movie_files",
   "get_radarr_movie_file",
@@ -52,6 +59,7 @@ const SONARR_WRITE_TOOLS = [
   "refresh_sonarr_series",
   "rescan_sonarr_series",
   "grab_sonarr_release",
+  "grab_sonarr_season_release",
   "remove_sonarr_queue_item",
   "execute_sonarr_manual_import",
   "rename_sonarr_episode_files",

@@ -50,6 +50,7 @@ export type RepairCaseServiceOptions = {
   maxConcurrent?: number;
   leaseMs?: number;
   maxRuntimeMs?: number;
+  webhookCoalesceMs?: number;
   ownerId?: string;
   logger?: Logger;
   now?: () => Date;
@@ -57,14 +58,17 @@ export type RepairCaseServiceOptions = {
 
 const DEFAULT_LEASE_MS = 31 * 60_000;
 const DEFAULT_RUNTIME_MS = 30 * 60_000;
+const DEFAULT_WEBHOOK_COALESCE_MS = 45_000;
+const MAX_WEBHOOK_REFUNDS = 100;
 
-/** Single-process scheduler. Durable ownership and all queue state remain in SQLite. */
 export class RepairCaseService {
   private readonly ownerId: string;
   private readonly queue: string[] = [];
   private readonly queued = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly pendingMessages = new Set<string>();
+  private readonly lastWebhookRunAt = new Map<string, number>();
+  private readonly coalesceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly idleWaiters: Array<() => void> = [];
   private running = 0;
   private started = false;
@@ -126,6 +130,7 @@ export class RepairCaseService {
       this.controllers.get(caseId)?.abort(new Error(`Repair case ${caseId} received a new user message`));
       void this.flushDeliveries();
     }
+    this.clearCoalesceTimer(caseId);
     if (["ready", "working", "verifying"].includes(repairCase.status) && !repairCase.leaseOwner) this.enqueue(caseId);
     this.drain();
     this.scheduleWake();
@@ -134,14 +139,30 @@ export class RepairCaseService {
 
   receiveEvent(event: InboundArrEvent): ReceiveEventResult {
     this.assertAccepting();
+    const multiAnyCases = new Set<string>();
+    const immediate = event.eventType.trim().toLowerCase().replace(/[^a-z0-9]+/g, "") === "manualinteractionrequired";
+    if (!immediate) {
+      for (const waitingCase of this.store.list({ statuses: ["waiting"], limit: 1000 })) {
+        if (isMultiAnyArrWake(this.store.getWake(waitingCase.id))) multiAnyCases.add(waitingCase.id);
+      }
+    }
     const result = this.store.receiveEvent(event);
-    for (const id of result.matchedCaseIds) this.enqueue(id);
+    for (const id of result.matchedCaseIds) {
+      const delayMs = !immediate && multiAnyCases.has(id) ? this.remainingWebhookCoalesceMs(id) : 0;
+      if (delayMs > 0) {
+        this.scheduleCoalescedEnqueue(id, delayMs);
+      } else {
+        this.clearCoalesceTimer(id);
+        this.enqueue(id);
+      }
+    }
     this.drain();
     this.scheduleWake();
     return result;
   }
 
   cancel(id: string, actor?: string): RepairCase | undefined {
+    this.clearCoalesceTimer(id);
     this.removeQueued(id);
     this.pendingMessages.delete(id);
     this.controllers.get(id)?.abort(new Error(`Repair case ${id} was cancelled`));
@@ -153,6 +174,7 @@ export class RepairCaseService {
 
   resume(id: string, actor?: string): RepairCase | undefined {
     this.assertAccepting();
+    this.clearCoalesceTimer(id);
     const repairCase = this.store.resume(id, actor);
     if (repairCase) { this.enqueue(id); this.drain(); this.scheduleWake(); }
     return repairCase;
@@ -164,6 +186,8 @@ export class RepairCaseService {
     this.started = false;
     if (this.wakeTimer) clearTimeout(this.wakeTimer);
     this.wakeTimer = undefined;
+    for (const timer of this.coalesceTimers.values()) clearTimeout(timer);
+    this.coalesceTimers.clear();
     this.queue.length = 0;
     this.queued.clear();
     for (const [id, controller] of this.controllers) {
@@ -178,6 +202,7 @@ export class RepairCaseService {
     const repairCases = this.store.listAll();
     for (const repairCase of repairCases) {
       if (["resolved", "exhausted", "cancelled"].includes(repairCase.status)) continue;
+      this.clearCoalesceTimer(repairCase.id);
       this.removeQueued(repairCase.id);
       this.pendingMessages.delete(repairCase.id);
       void this.options.onCancelWork?.(repairCase.id);
@@ -185,6 +210,7 @@ export class RepairCaseService {
       this.store.cancel(repairCase.id, actor);
     }
     if (repairCases.some((repairCase) => this.controllers.has(repairCase.id))) await this.waitForIdle();
+    this.lastWebhookRunAt.clear();
     this.scheduleWake();
     return this.store.deleteAll();
   }
@@ -222,7 +248,10 @@ export class RepairCaseService {
     const latestActivity = this.store.latestActivity(id);
     const resume = resumeContext(latestActivity);
     const leaseMs = this.options.leaseMs ?? DEFAULT_LEASE_MS;
-    const monitoring = resume?.source === "timer" && Boolean(readExternalWait(this.store.get(id)?.checkpoint));
+    const beforeClaim = this.store.get(id);
+    const priorWebhookRefunds = readWebhookRefunds(beforeClaim?.checkpoint);
+    const monitoring = (resume?.source === "timer" && Boolean(readExternalWait(beforeClaim?.checkpoint)))
+      || (resume?.source === "webhook" && priorWebhookRefunds < MAX_WEBHOOK_REFUNDS);
     const repairCase = this.store.claimRunnable(id, this.ownerId, leaseMs, { monitoring });
     if (!repairCase) {
       const current = this.store.get(id);
@@ -236,6 +265,7 @@ export class RepairCaseService {
     this.controllers.set(id, controller);
     let timedOut = false;
     let runAgain = false;
+    let coalesceRerunMs = 0;
     const progressMessages = new Set<string>();
     const quietFallback = resume?.source === "timer" && Boolean(readExternalWait(repairCase.checkpoint) || resume.provider);
     const timeout = setTimeout(() => {
@@ -256,11 +286,12 @@ export class RepairCaseService {
         signal: controller.signal,
         resume,
         progress: async (progress) => {
-          // Routine monitoring stays quiet; changed results and errors still get delivered below.
           if (quietFallback) return;
           const normalized = JSON.stringify(progress) ?? String(progress);
           if (progressMessages.has(normalized)) return;
           progressMessages.add(normalized);
+          const progressText = extractVisibleText(progress);
+          if (progressText && latestBotVisibleTextSinceLastUser(this.store, id) === progressText) return;
           const current = this.store.get(id);
           if (current && current.leaseOwner === this.ownerId) {
             this.store.addActivity(id, "progress", progress, this.ownerId);
@@ -295,6 +326,8 @@ export class RepairCaseService {
       }
       if (result?.wake) {
         let quiet = false;
+        const refundWebhook = resume?.source === "webhook" && priorWebhookRefunds < MAX_WEBHOOK_REFUNDS;
+        const nextWebhookRefunds = refundWebhook ? priorWebhookRefunds + 1 : priorWebhookRefunds;
         if (result.externalWait) {
           const planned = planExternalWait(result.externalWait, result.wake, repairCase.checkpoint, resume, this.options.now?.());
           result.wake = planned.wake;
@@ -302,16 +335,31 @@ export class RepairCaseService {
           result.checkpoint = {
             ...(checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint) ? checkpoint : { summary: checkpoint }),
             externalWait: planned.state,
+            ...(nextWebhookRefunds > 0 ? { webhookRefunds: nextWebhookRefunds } : {}),
           };
           quiet = planned.quiet;
           this.store.saveWaitCheckpoint(id, this.ownerId, result.checkpoint, {
-            refundAttempt: planned.unchanged && resume?.source === "timer",
+            refundAttempt: (planned.unchanged && resume?.source === "timer") || refundWebhook,
             availableAt: planned.state.availableAt,
           });
+        } else if (refundWebhook) {
+          const checkpoint = result.checkpoint ?? repairCase.checkpoint;
+          result.checkpoint = {
+            ...(checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint) ? checkpoint : { summary: checkpoint }),
+            webhookRefunds: nextWebhookRefunds,
+          };
+          this.store.saveWaitCheckpoint(id, this.ownerId, result.checkpoint, { refundAttempt: true });
         }
         if (result.checkpoint !== undefined) this.store.transition(id, "verifying", { from: ["working", "verifying"], checkpoint: result.checkpoint, actor: this.ownerId });
         this.store.setWake(id, result.wake);
         runAgain = this.store.get(id)?.status === "ready";
+        if (runAgain && resume?.source === "webhook" && isMultiAnyArrWake(result.wake)) {
+          const latestAfterWake = this.store.latestActivity(id);
+          const replayEventType = (latestAfterWake?.details as { eventType?: string } | undefined)?.eventType;
+          if (replayEventType !== "manualinteractionrequired") {
+            coalesceRerunMs = this.webhookCoalesceMs();
+          }
+        }
         if (!runAgain) {
           if (quiet) {
             this.store.addActivity(id, "wait_unchanged", { externalWait: readExternalWait(result.checkpoint), notificationSuppressed: true }, this.ownerId);
@@ -351,6 +399,7 @@ export class RepairCaseService {
       }
     } finally {
       clearTimeout(timeout);
+      if (resume?.source === "webhook") this.lastWebhookRunAt.set(id, this.nowMs());
       const current = this.store.get(id);
       if (current?.leaseOwner === this.ownerId) {
         if (this.stopping) {
@@ -361,7 +410,10 @@ export class RepairCaseService {
         }
       }
       this.controllers.delete(id);
-      if (!this.stopping && (runAgain || this.store.get(id)?.status === "ready")) this.enqueue(id);
+      if (!this.stopping && (runAgain || this.store.get(id)?.status === "ready")) {
+        if (coalesceRerunMs > 0) this.scheduleCoalescedEnqueue(id, coalesceRerunMs);
+        else this.enqueue(id);
+      }
       void this.flushDeliveries();
       this.scheduleWake();
     }
@@ -420,6 +472,43 @@ export class RepairCaseService {
     while (index >= 0) { this.queue.splice(index, 1); index = this.queue.indexOf(id); }
   }
 
+  private nowMs(): number {
+    return this.options.now?.().getTime() ?? Date.now();
+  }
+
+  private webhookCoalesceMs(): number {
+    return Math.max(0, this.options.webhookCoalesceMs ?? DEFAULT_WEBHOOK_COALESCE_MS);
+  }
+
+  private remainingWebhookCoalesceMs(caseId: string): number {
+    const windowMs = this.webhookCoalesceMs();
+    if (windowMs <= 0) return 0;
+    const last = this.lastWebhookRunAt.get(caseId);
+    if (last === undefined) return 0;
+    return Math.max(0, windowMs - (this.nowMs() - last));
+  }
+
+  private scheduleCoalescedEnqueue(caseId: string, delayMs: number): void {
+    if (this.stopping || this.coalesceTimers.has(caseId)) return;
+    const timer = setTimeout(() => {
+      this.coalesceTimers.delete(caseId);
+      if (this.stopping) return;
+      if (this.store.get(caseId)?.status === "ready") {
+        this.enqueue(caseId);
+        this.drain();
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.coalesceTimers.set(caseId, timer);
+  }
+
+  private clearCoalesceTimer(caseId: string): void {
+    const timer = this.coalesceTimers.get(caseId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.coalesceTimers.delete(caseId);
+  }
+
   private waitForIdle(): Promise<void> {
     if (this.running === 0) return Promise.resolve();
     return new Promise((resolve) => this.idleWaiters.push(resolve));
@@ -428,6 +517,44 @@ export class RepairCaseService {
   private assertAccepting(): void {
     if (this.stopping) throw new Error("Repair case service is shutting down");
   }
+}
+
+function isMultiAnyArrWake(wake: RepairCaseWake | undefined): boolean {
+  if (!wake || wake.type !== "arr_event") return false;
+  if ((wake.completionPolicy ?? "any") !== "any") return false;
+  const mediaIds = [...new Set([...(wake.mediaIds ?? []), ...(wake.mediaId ? [wake.mediaId] : [])])];
+  return mediaIds.length > 1 || mediaIds.some((item) => item.startsWith("series:"));
+}
+
+function readWebhookRefunds(checkpoint: unknown): number {
+  if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return 0;
+  const value = (checkpoint as { webhookRefunds?: unknown }).webhookRefunds;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
+function extractVisibleText(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() || undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  for (const key of ["userUpdate", "content", "message"]) {
+    if (typeof record[key] === "string" && record[key].trim()) return record[key].trim();
+  }
+  return undefined;
+}
+
+function latestBotVisibleTextSinceLastUser(store: RepairCaseStore, caseId: string): string | undefined {
+  const messages = store.listMessages(caseId);
+  const lastUserAt = [...messages].reverse().find((item) => item.role === "user")?.createdAt;
+  const activities = store.listActivity(caseId);
+  const visibleKinds = new Set(["progress", "waiting", "user_update", "resolved", "needs_input", "blocked"]);
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const entry = activities[index]!;
+    if (lastUserAt && entry.createdAt < lastUserAt) break;
+    if (!visibleKinds.has(entry.kind)) continue;
+    const text = extractVisibleText(entry.details);
+    if (text) return text;
+  }
+  return undefined;
 }
 
 function fallbackSystemMessage({ type, details }: RepairCaseSystemEvent): string {

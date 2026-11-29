@@ -192,13 +192,18 @@ export class DiscordBotService {
     const channel = await this.client.channels.fetch(repairCase.threadId);
     if (!channel?.isTextBased() || !("send" in channel)) throw new Error("Repair thread is unavailable");
     if (channel.isThread() && channel.archived && !channel.locked) await channel.setArchived(false, "Repair work resumed");
-    const sent = await channel.send({
-      content: truncateDiscord(content),
-      allowedMentions: { parse: [] },
-      nonce: `repair-${delivery.id}`,
-      enforceNonce: true,
-    });
-    this.repairCases?.addMessage(repairCase.id, { role: "assistant", content: truncateDiscord(content), sourceMessageId: sent.id });
+    const chunks = splitDiscordMessage(content);
+    let firstMessageId: string | undefined;
+    for (let index = 0; index < chunks.length; index += 1) {
+      const sent = await channel.send({
+        content: chunks[index]!,
+        allowedMentions: { parse: [] },
+        nonce: index === 0 ? `repair-${delivery.id}` : `repair-${delivery.id}-${index}`,
+        enforceNonce: true,
+      });
+      if (index === 0) firstMessageId = sent.id;
+    }
+    this.repairCases?.addMessage(repairCase.id, { role: "assistant", content: chunks.join("\n"), sourceMessageId: firstMessageId });
     await this.settleRepairIndicators(repairCase);
   }
 
@@ -447,6 +452,23 @@ function isAllowed(value: string | null, allowed: Set<string>): boolean {
 function truncateDiscord(value: string): string {
   if (value.length <= 1900) return value;
   return `${value.slice(0, 1880)}\n...`;
+}
+
+export function splitDiscordMessage(value: string, maxLength = 1900): string[] {
+  const trimmed = value.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxLength) return [trimmed];
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  while (remaining.length > maxLength) {
+    let splitAt = remaining.lastIndexOf("\n", maxLength);
+    if (splitAt < Math.floor(maxLength * 0.4)) splitAt = remaining.lastIndexOf(" ", maxLength);
+    if (splitAt < Math.floor(maxLength * 0.4)) splitAt = maxLength;
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
 }
 
 export function formatAgentProgress(titles: string[], message?: string): string {

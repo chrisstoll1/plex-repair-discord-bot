@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DiscordBotService } from "../src/discord/bot.js";
+import { DiscordBotService, splitDiscordMessage } from "../src/discord/bot.js";
 import type { RepairCase, RepairCaseStatus } from "../src/storage/repair-cases.js";
 
 const logger = {
@@ -168,3 +168,15 @@ function fakeMessage(id: string, channel: unknown, client: unknown = { user: { i
   };
   return message;
 }
+
+test("splitDiscordMessage splits long multi-line updates cleanly without losing content", () => {
+  const lines = Array.from({ length: 60 }, (_, index) => `Season ${index + 1}: episodes 1, 2, 3, 4, 5, 6, 7, 8, 9, 10`);
+  const full = lines.join("\n");
+  assert.ok(full.length > 1900);
+  const chunks = splitDiscordMessage(full, 1900);
+  assert.ok(chunks.length >= 2);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 1900);
+  }
+  assert.equal(chunks.join("\n"), full);
+});

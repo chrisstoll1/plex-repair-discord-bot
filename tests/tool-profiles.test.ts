@@ -22,6 +22,7 @@ const WRITE_TOOLS = new Set([
   "rescan_sonarr_series",
   "grab_radarr_release",
   "grab_sonarr_release",
+  "grab_sonarr_season_release",
   "remove_radarr_queue_item",
   "remove_sonarr_queue_item",
   "execute_radarr_manual_import",
@@ -45,6 +46,13 @@ test("read-only profiles contain no repair tools", () => {
     assert.equal(isRepairToolProfile(profile), false);
   }
   assert.equal(TOOL_PROFILES.plex_agent.includes("get_plex_library_status"), true);
+  assert.equal(TOOL_PROFILES.sonarr_agent.includes("get_sonarr_season_releases"), true);
+  assert.equal(TOOL_PROFILES.sonarr_agent.includes("get_sonarr_indexers"), true);
+  assert.equal(TOOL_PROFILES.sonarr_agent.includes("get_sonarr_profiles"), true);
+  assert.equal(TOOL_PROFILES.sonarr_agent.includes("get_sonarr_logs"), true);
+  assert.equal(TOOL_PROFILES.radarr_agent.includes("get_radarr_indexers"), true);
+  assert.equal(TOOL_PROFILES.radarr_agent.includes("get_radarr_profiles"), true);
+  assert.equal(TOOL_PROFILES.radarr_agent.includes("get_radarr_logs"), true);
 });
 
 test("repair profiles expose every write tool once and remain service-scoped", () => {
