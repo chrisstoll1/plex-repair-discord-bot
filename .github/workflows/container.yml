@@ -7,13 +7,24 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      release_pr:
+        description: "Release pull request number to merge, tag, and publish after validation"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build:
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.app_version }}
+      digest: ${{ steps.push.outputs.digest }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +42,7 @@ jobs:
           npm ci
           npm --prefix frontend ci
       - name: Set image version
+        id: version
         shell: bash
         run: |
           version="$(node -p 'JSON.parse(require("fs").readFileSync("package.json", "utf8")).version')"
@@ -38,8 +50,10 @@ jobs:
             test "$GITHUB_REF_NAME" = "v$version"
             git merge-base --is-ancestor "$GITHUB_SHA" origin/master
             echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+            echo "app_version=$version" >> "$GITHUB_OUTPUT"
           else
             echo "APP_VERSION=$version-build.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+            echo "app_version=$version" >> "$GITHUB_OUTPUT"
           fi
       - name: Validate application
         run: |
@@ -66,7 +80,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: push
+        uses: docker/build-push-action@v6
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
         with:
           context: .
@@ -83,3 +98,98 @@ jobs:
             org.opencontainers.image.version=${{ env.APP_VERSION }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+
+  github-release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+        with:
+          script: |
+            const { publishGithubRelease } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/publish-github-release.mjs`);
+            await publishGithubRelease({
+              github,
+              context,
+              core,
+              version: process.env.RELEASE_VERSION,
+              digest: process.env.IMAGE_DIGEST,
+            });
+
+  publish-release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.release_pr != ''
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - id: finalize
+        uses: actions/github-script@v7
+        env:
+          RELEASE_PR: ${{ inputs.release_pr }}
+        with:
+          script: |
+            const { finalizePiRelease } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/finalize-pi-release.mjs`);
+            const result = await finalizePiRelease({
+              github,
+              context,
+              core,
+              pullNumber: process.env.RELEASE_PR,
+            });
+            core.setOutput("version", result.version);
+            core.setOutput("release_sha", result.releaseSha);
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.finalize.outputs.release_sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            APP_VERSION=${{ steps.finalize.outputs.version }}
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ steps.finalize.outputs.version }}
+            ghcr.io/${{ github.repository }}:build-${{ github.run_number }}.${{ github.run_attempt }}
+            ghcr.io/${{ github.repository }}:sha-${{ steps.finalize.outputs.release_sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.finalize.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.finalize.outputs.release_sha }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}/commit/${{ steps.finalize.outputs.release_sha }}
+      - uses: actions/github-script@v7
+        env:
+          RELEASE_VERSION: ${{ steps.finalize.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        with:
+          script: |
+            const { publishGithubRelease } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/publish-github-release.mjs`);
+            await publishGithubRelease({
+              github,
+              context,
+              core,
+              version: process.env.RELEASE_VERSION,
+              digest: process.env.IMAGE_DIGEST,
+            });
