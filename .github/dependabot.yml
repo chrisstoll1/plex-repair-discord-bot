@@ -11,4 +11,4 @@ updates:
     versioning-strategy: "increase"
     allow:
       - dependency-name: "@earendil-works/pi-coding-agent"
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 5

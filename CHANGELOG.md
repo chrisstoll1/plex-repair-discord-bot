@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.6
+
+- Update the Pi Coding Agent SDK to 1.12.0 and resolve transitive dependency security advisories.
+- Automate patch version bumps, Git tags, stable container images, and GitHub Releases when Pi SDK updates auto-merge, and enable auto-merge for lockfile-only Dependabot security fixes.
+
 ## 0.2.5
 
 - Add Sonarr season-level interactive release lookup (`get_sonarr_season_releases`), target-validated full-season manual grab (`grab_sonarr_season_release`), and per-indexer/full-season counts on release pages.

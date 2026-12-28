@@ -65,13 +65,16 @@ node scripts/check-truenas-catalog.mjs --image plex-repairman:dev
 | `packaging/truenas/` | TrueNAS Community catalog definition and test fixtures |
 | `docs/` | User, operations, and developer documentation (synced to GitHub Wiki) |
 
-## Automated Pi SDK Updates
+## Automated Pi SDK Updates & Releases
 
-Dependabot checks `@earendil-works/pi-coding-agent` weekly (Mondays at 09:00 America/New_York) via [.github/dependabot.yml](../.github/dependabot.yml).
+Dependabot checks `@earendil-works/pi-coding-agent` weekly (Mondays at 09:00 America/New_York) via [.github/dependabot.yml](../.github/dependabot.yml) with `open-pull-requests-limit: 5`, and repository-level Dependabot Security Updates monitor both lockfiles for transitive vulnerability fixes.
 
 - Update PRs run `npm run typecheck`, `npm test`, dependency audits, Docker build, container smoke checks, and TrueNAS catalog checks without publishing an image.
 - `scripts/patch-pi-streaming.mjs` enforces a 64 KB tool-argument limit on Pi's incremental streaming parser during `npm install`; unknown SDK source layouts fail installation immediately.
-- Once the required `build` check succeeds, [.github/workflows/pi-auto-merge.yml](../.github/workflows/pi-auto-merge.yml) (running from `master`) automatically merges same-repository Dependabot PRs that touch only `package.json` and `package-lock.json` for `@earendil-works/pi-coding-agent`, then dispatches the Container workflow to publish the updated image. Catalog updates never change the user's configured model.
+- Once the required `build` check succeeds, [.github/workflows/pi-auto-merge.yml](../.github/workflows/pi-auto-merge.yml) (running from `master`) automatically merges same-repository Dependabot PRs that either:
+  - update only `@earendil-works/pi-coding-agent` in `package.json` and `package-lock.json`, or
+  - apply lockfile-only security fixes in `package-lock.json` or `frontend/package-lock.json` (which dispatches `Container` on `master` to refresh `:latest`).
+- After merging a Pi SDK update, `pi-auto-merge.yml` opens an automated patch-release PR (`release/v<version>`) bumping the application version, TrueNAS catalog version, and `CHANGELOG.md`, then dispatches [.github/workflows/container.yml](../.github/workflows/container.yml). Once `build` succeeds on that release PR, `publish-release` merges it into `master`, creates the `v<version>` Git tag, publishes the stable GHCR image (`:latest` and `:<version>`), and creates the GitHub Release. Manual `v<version>` tag pushes also publish the matching GitHub Release automatically. Catalog updates never change the user's configured model.
 
 ## Documentation & GitHub Wiki Sync
 
