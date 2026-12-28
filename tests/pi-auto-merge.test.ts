@@ -301,7 +301,10 @@ test("publishGithubRelease creates a release from CHANGELOG notes and skips exis
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "repairman-release-notes-"));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
   const changelogPath = path.join(tempDir, "CHANGELOG.md");
-  fs.writeFileSync(changelogPath, "# Changelog\n\n## 0.2.6\n\n- Update the Pi Coding Agent SDK to 1.12.0.\n\n## 0.2.5\n\n- Earlier.\n");
+  fs.writeFileSync(
+    changelogPath,
+    "# Changelog\n\n## 0.2.6\n\n- Update the Pi Coding Agent SDK to 1.12.0.\n- Automate GitHub Releases.\n\n## 0.2.5\n\n- Earlier.\n",
+  );
 
   const body = formatReleaseBody({
     version: "0.2.6",
@@ -311,6 +314,8 @@ test("publishGithubRelease creates a release from CHANGELOG notes and skips exis
     runUrl: "https://github.com/chrisstoll1/plex-repair-discord-bot/actions/runs/42",
   });
   assert.match(body, /Update the Pi Coding Agent SDK to 1\.12\.0\./);
+  assert.match(body, /Automate GitHub Releases\./);
+  assert.doesNotMatch(body, /Earlier\./);
   assert.match(body, /ghcr\.io\/chrisstoll1\/plex-repair-discord-bot:0\.2\.6@sha256:abc123/);
   assert.match(body, /actions\/runs\/42/);
 

@@ -3,9 +3,11 @@ import fs from "node:fs";
 export function extractChangelogSection(changelog, version) {
   const normalized = changelog.replace(/\r\n/g, "\n");
   const escaped = version.replaceAll(".", "\\.");
-  const pattern = new RegExp(`^## ${escaped}\\n+([\\s\\S]*?)(?=\\n## |\\s*$)`, "m");
-  const match = pattern.exec(normalized);
-  return match ? match[1].trim() : "";
+  const start = normalized.match(new RegExp(`^## ${escaped}\\n+`, "m"));
+  if (!start || start.index === undefined) return "";
+  const rest = normalized.slice(start.index + start[0].length);
+  const nextHeading = rest.search(/\n## /);
+  return (nextHeading >= 0 ? rest.slice(0, nextHeading) : rest).trim();
 }
 
 export function formatReleaseBody({ version, changelog, repository, digest, runUrl }) {
