@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7
+
+- Classify AI provider usage/quota limits and temporary rate limits separately from unexpected errors, delivering clear Discord guidance while retaining raw diagnostics in repair activity.
+- Align AI authentication and unavailable-model Discord guidance to reference Settings -> AI.
+
 ## 0.2.6
 
 - Update the Pi Coding Agent SDK to 1.12.0 and resolve transitive dependency security advisories.
