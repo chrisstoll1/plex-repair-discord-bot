@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { Logger } from "pino";
-import { AiAuthenticationError, ModelUnavailableError } from "./model-errors.js";
+import { AiAuthenticationError, AiRateLimitError, AiUsageLimitError, ModelUnavailableError } from "./model-errors.js";
 import { planExternalWait, readExternalWait, type ExternalWait } from "./external-wait.js";
 import {
   RepairCaseStore,
@@ -393,6 +393,8 @@ export class RepairCaseService {
           error: error instanceof Error ? error.message : String(error),
           ...(error instanceof ModelUnavailableError ? { errorCode: "model_unavailable" } : {}),
           ...(error instanceof AiAuthenticationError ? { errorCode: "ai_authentication" } : {}),
+          ...(error instanceof AiUsageLimitError ? { errorCode: "ai_usage_limit" } : {}),
+          ...(error instanceof AiRateLimitError ? { errorCode: "ai_rate_limit" } : {}),
         };
         this.store.transition(id, "blocked", { from: ["working", "verifying"], actor: this.ownerId, details });
         await this.reportSystemEvent(this.store.get(id)!, { type: "runner_error", details }, `${runKey}:error`);
@@ -558,11 +560,19 @@ function latestBotVisibleTextSinceLastUser(store: RepairCaseStore, caseId: strin
 }
 
 function fallbackSystemMessage({ type, details }: RepairCaseSystemEvent): string {
-  if (type === "runner_error" && details && typeof details === "object" && "errorCode" in details && details.errorCode === "ai_authentication") {
-    return "I couldn’t continue because the AI login has expired or is no longer valid. Please ask your admin to reconnect the AI login on the web portal’s Connections page, then send another message here to retry this repair.";
-  }
-  if (type === "runner_error" && details && typeof details === "object" && "errorCode" in details && details.errorCode === "model_unavailable") {
-    return "The configured AI model is not available. Please ask your admin to select an available model in Bot Settings, then send another message here to retry this repair.";
+  if (type === "runner_error" && details && typeof details === "object" && "errorCode" in details) {
+    if (details.errorCode === "ai_authentication") {
+      return "I couldn’t continue because the AI login has expired or is no longer valid. Please ask your admin to reconnect the AI provider in Settings → AI, then send another message here to retry this repair.";
+    }
+    if (details.errorCode === "model_unavailable") {
+      return "The configured AI model is not available. Please ask your admin to select an available model in Settings → AI, then send another message here to retry this repair.";
+    }
+    if (details.errorCode === "ai_usage_limit") {
+      return "I couldn’t continue because the AI provider’s usage or billing limit has been reached. Please try again after the limit resets, or ask your admin to check AI usage or configure a fallback model in Settings → AI.";
+    }
+    if (details.errorCode === "ai_rate_limit") {
+      return "I couldn’t continue because the AI provider is temporarily rate-limiting requests. Please wait a moment and send another message here to retry this repair.";
+    }
   }
   if (type === "timeout_continuing") return "This is taking longer than expected, but I’m continuing automatically and will update you when I have a useful result.";
   if (type === "attempts_exhausted") return "I couldn’t complete this repair after several attempts. Please add any new details here and I can try again.";

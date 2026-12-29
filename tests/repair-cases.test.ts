@@ -6,7 +6,7 @@ import test from "node:test";
 import type { AppConfig } from "../src/config.js";
 import { RepairCaseService } from "../src/agent/repair-case-service.js";
 import { readExternalWait, type ExternalWait } from "../src/agent/external-wait.js";
-import { AiAuthenticationError, ModelUnavailableError } from "../src/agent/model-errors.js";
+import { AiAuthenticationError, AiRateLimitError, AiUsageLimitError, ModelUnavailableError } from "../src/agent/model-errors.js";
 import { openDatabase, type AppDatabase } from "../src/storage/db.js";
 import { RepairCaseStore, type CreateRepairCase } from "../src/storage/repair-cases.js";
 
@@ -665,7 +665,7 @@ test("unavailable models deliver admin guidance without another AI call and reta
   t.after(() => service.shutdown());
   service.start();
   await waitUntil(() => store.get(repairCase.id)?.status === "blocked" && delivered.length === 1);
-  assert.deepEqual(delivered, [{ content: "The configured AI model is not available. Please ask your admin to select an available model in Bot Settings, then send another message here to retry this repair." }]);
+  assert.deepEqual(delivered, [{ content: "The configured AI model is not available. Please ask your admin to select an available model in Settings → AI, then send another message here to retry this repair." }]);
   assert.equal(statusCalls, 0);
   assert.equal(store.get(repairCase.id)?.attempts, 1);
   const failure = store.listActivity(repairCase.id).find((entry) => entry.kind === "status_changed" && (entry.details as { to?: string }).to === "blocked");
@@ -695,7 +695,7 @@ test("expired AI login on a follow-up gives reconnect guidance and preserves the
   service.start();
   service.notifyNewMessage(repairCase.id, { content: "So there are no sources for this episode", sourceMessageId: "question" });
   await waitUntil(() => store.get(repairCase.id)?.status === "blocked" && delivered.length === 1);
-  assert.deepEqual(delivered, [{ content: "I couldn’t continue because the AI login has expired or is no longer valid. Please ask your admin to reconnect the AI login on the web portal’s Connections page, then send another message here to retry this repair." }]);
+  assert.deepEqual(delivered, [{ content: "I couldn’t continue because the AI login has expired or is no longer valid. Please ask your admin to reconnect the AI provider in Settings → AI, then send another message here to retry this repair." }]);
   assert.equal(statusCalls, 0);
   assert.equal(store.get(repairCase.id)?.attempts, 1);
   assert.equal(store.get(repairCase.id)?.leaseOwner, undefined);
@@ -708,6 +708,63 @@ test("expired AI login on a follow-up gives reconnect guidance and preserves the
   service.notifyNewMessage(repairCase.id, { content: "Login reconnected, try again", sourceMessageId: "retry" });
   await waitUntil(() => store.get(repairCase.id)?.status === "resolved");
   assert.equal(store.get(repairCase.id)?.attempts, 2);
+});
+
+test("AI usage limit gives clear quota guidance, retains diagnostics, and allows retry after reset", async (t) => {
+  const { db } = openFixture(t);
+  const store = new RepairCaseStore(db);
+  const repairCase = store.create(caseParams("usage-limit"));
+  const checkpoint = { summary: "Waiting on subtitle check" };
+  store.transition(repairCase.id, "blocked", { from: ["ready"], checkpoint });
+  const error = "AI request failed (openai-codex/gpt-6.3-astra): Codex error: The usage limit has been reached";
+  const delivered: unknown[] = [];
+  let statusCalls = 0;
+  let quotaReset = false;
+  const service = new RepairCaseService(store, {
+    runner: async () => {
+      if (!quotaReset) throw new AiUsageLimitError(error);
+      return { status: "resolved" };
+    },
+    onSystemEvent: async () => { statusCalls += 1; throw new Error("AI is unavailable"); },
+    onDelivery: async (delivery) => { delivered.push(delivery.payload); },
+  });
+  t.after(() => service.shutdown());
+  service.start();
+  service.notifyNewMessage(repairCase.id, { content: "Check subtitles", sourceMessageId: "usage-1" });
+  await waitUntil(() => store.get(repairCase.id)?.status === "blocked" && delivered.length === 1);
+  assert.deepEqual(delivered, [{ content: "I couldn’t continue because the AI provider’s usage or billing limit has been reached. Please try again after the limit resets, or ask your admin to check AI usage or configure a fallback model in Settings → AI." }]);
+  assert.equal(statusCalls, 0);
+  assert.deepEqual(store.get(repairCase.id)?.checkpoint, checkpoint);
+  const failure = store.listActivity(repairCase.id).find((entry) => entry.kind === "status_changed" && (entry.details as { errorCode?: string }).errorCode === "ai_usage_limit");
+  assert.deepEqual(failure?.details, { from: "working", to: "blocked", error, errorCode: "ai_usage_limit" });
+  assert.doesNotMatch(JSON.stringify(delivered), /openai-codex|gpt-6|unexpected problem/);
+
+  quotaReset = true;
+  service.notifyNewMessage(repairCase.id, { content: "Try again now", sourceMessageId: "usage-2" });
+  await waitUntil(() => store.get(repairCase.id)?.status === "resolved");
+  assert.equal(store.get(repairCase.id)?.attempts, 2);
+});
+
+test("temporary AI rate limit gives clear retry guidance without exposing provider diagnostics", async (t) => {
+  const { db } = openFixture(t);
+  const store = new RepairCaseStore(db);
+  const repairCase = store.create(caseParams("rate-limit"));
+  const error = "AI request failed (anthropic/claude-sonnet): 429 Too many requests";
+  const delivered: unknown[] = [];
+  let statusCalls = 0;
+  const service = new RepairCaseService(store, {
+    runner: async () => { throw new AiRateLimitError(error); },
+    onSystemEvent: async () => { statusCalls += 1; throw new Error("AI is unavailable"); },
+    onDelivery: async (delivery) => { delivered.push(delivery.payload); },
+  });
+  t.after(() => service.shutdown());
+  service.start();
+  await waitUntil(() => store.get(repairCase.id)?.status === "blocked" && delivered.length === 1);
+  assert.deepEqual(delivered, [{ content: "I couldn’t continue because the AI provider is temporarily rate-limiting requests. Please wait a moment and send another message here to retry this repair." }]);
+  assert.equal(statusCalls, 0);
+  const failure = store.listActivity(repairCase.id).find((entry) => entry.kind === "status_changed" && (entry.details as { errorCode?: string }).errorCode === "ai_rate_limit");
+  assert.deepEqual(failure?.details, { from: "working", to: "blocked", error, errorCode: "ai_rate_limit" });
+  assert.doesNotMatch(JSON.stringify(delivered), /anthropic|claude|unexpected problem/);
 });
 
 test("a follow-up interrupts stale running work and reruns with the new message", async (t) => {
